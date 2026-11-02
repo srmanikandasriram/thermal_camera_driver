@@ -11,6 +11,10 @@ Usage:
     # Multiple cameras, explicit device/port
     python record_thermal_video.py --camera 1:COM4 --camera 2:COM6 \\
         --output dual_recording.npz --duration 60 --compress
+
+    # Mixed pixel formats: camera 1 in 8-bit AGC, camera 2 in raw 16-bit (default)
+    python record_thermal_video.py --camera 1:COM4:8bit --camera 2:COM6:raw \\
+        --output mixed_recording.npz --duration 60
 """
 
 import sys
@@ -26,21 +30,30 @@ from tqdm import tqdm
 from wrapper_boson import BosonWithTelemetry
 
 
-def parse_camera_spec(spec: str) -> Tuple[int, Optional[str]]:
+def parse_camera_spec(spec: str) -> Tuple[int, Optional[str], str]:
     """
-    Parse a "--camera" value of the form "DEVICE" or "DEVICE:PORT".
+    Parse a "--camera" value of the form "DEVICE", "DEVICE:PORT",
+    "DEVICE:FORMAT", or "DEVICE:PORT:FORMAT".
 
     Args:
-        spec: Raw command line value, e.g. "0" or "1:COM4"
+        spec: Raw command line value, e.g. "0", "1:COM4", or "1:COM4:8bit"
 
     Returns:
-        Tuple of (device index, port or None)
+        Tuple of (device index, port or None, pixel format: "raw" or "8bit")
     """
-    if ":" in spec:
-        device_str, port = spec.rsplit(":", 1)
+    parts = spec.split(":")
+    pixel_format = "raw"
+    if parts and parts[-1].lower() in ("raw", "8bit"):
+        pixel_format = parts.pop().lower()
+
+    if len(parts) == 1:
+        device_str, port = parts[0], None
+    elif len(parts) == 2:
+        device_str, port = parts
     else:
-        device_str, port = spec, None
-    return int(device_str), port
+        raise ValueError(f"Invalid --camera spec: {spec!r}")
+
+    return int(device_str), port, pixel_format
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,11 +72,18 @@ Examples:
     # Record from two cameras (device 1 on COM4, device 2 on COM6)
     python record_thermal_video.py --camera 1:COM4 --camera 2:COM6 \\
         --output dual_recording.npz --duration 120
+
+    # Camera 1 in 8-bit AGC mode, camera 2 in raw 16-bit mode
+    python record_thermal_video.py --camera 1:COM4:8bit --camera 2:COM6:raw \\
+        --output mixed_recording.npz --duration 60
         """
     )
     parser.add_argument('--camera', action='append', dest='cameras', default=None,
-                       help='Camera as DEVICE or DEVICE:PORT (repeatable). '
-                            'If omitted, a single auto-detected camera is used.')
+                       help='Camera as DEVICE, DEVICE:PORT, DEVICE:FORMAT, or '
+                            'DEVICE:PORT:FORMAT (repeatable), where FORMAT is '
+                            '"raw" (16-bit pre-AGC, default) or "8bit" (8-bit AGC; '
+                            'telemetry rows are saved but not decoded, see README). '
+                            'If omitted, a single auto-detected camera is used in raw mode.')
     parser.add_argument('--output', type=str, required=True,
                        help='Output file path (will create directories if needed)')
     parser.add_argument('--duration', type=int, default=10,
@@ -97,13 +117,14 @@ def initialize_cameras(camera_specs: List[str], disable_auto_ffc: bool,
     Raises:
         RuntimeError: If any camera fails to initialize
     """
-    specs = [parse_camera_spec(s) for s in camera_specs] if camera_specs else [(None, None)]
+    specs = [parse_camera_spec(s) for s in camera_specs] if camera_specs else [(None, None, "raw")]
     cameras: List[BosonWithTelemetry] = []
 
     try:
-        for i, (device, port) in enumerate(specs):
-            print(f"Connecting to thermal camera {i} (device={device}, port={port})...")
-            camera = BosonWithTelemetry(device=device, port=port)
+        for i, (device, port, pixel_format) in enumerate(specs):
+            print(f"Connecting to thermal camera {i} (device={device}, port={port}, "
+                  f"pixel_format={pixel_format})...")
+            camera = BosonWithTelemetry(device=device, port=port, pixel_format=pixel_format)
             cameras.append(camera)
             print(f"Camera {i} connected successfully.")
 
@@ -211,6 +232,9 @@ def save_data(cameras: List[BosonWithTelemetry], output_file: str, compress: boo
     """
     print("Processing and saving data...")
 
+    def dropped_str(count: int) -> str:
+        return "not tracked (8bit mode)" if count < 0 else f"{count} dropped"
+
     arrays = {}
     if len(cameras) == 1:
         camera = cameras[0]
@@ -219,7 +243,7 @@ def save_data(cameras: List[BosonWithTelemetry], output_file: str, compress: boo
         arrays['thr_cam_timestamp_offset'] = camera.timestamp_offset
         arrays['dropped_frame_count'] = camera.dropped_frame_count
         print(f"Captured {len(arrays['raw_thr_frames'])} frames "
-              f"({camera.dropped_frame_count} dropped)")
+              f"({dropped_str(camera.dropped_frame_count)})")
     else:
         for i, camera in enumerate(cameras):
             frames = np.array(camera.logged_images)
@@ -228,7 +252,7 @@ def save_data(cameras: List[BosonWithTelemetry], output_file: str, compress: boo
             arrays[f'thr_cam_timestamp_offset_{i}'] = camera.timestamp_offset
             arrays[f'dropped_frame_count_{i}'] = camera.dropped_frame_count
             print(f"Camera {i} captured {len(frames)} frames "
-                  f"({camera.dropped_frame_count} dropped)")
+                  f"({dropped_str(camera.dropped_frame_count)})")
 
     np.savez(output_file, **arrays)
     print(f"Data saved to: {output_file}")

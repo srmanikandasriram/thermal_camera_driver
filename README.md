@@ -40,11 +40,18 @@ Single camera, auto-detected:
 python record_thermal_video.py --output recording.npz --duration 30
 ```
 
-Multiple cameras, explicit device index and serial port (`DEVICE` or `DEVICE:PORT`, repeatable — use `discover_cameras.py` to find these):
+Multiple cameras, explicit device index and serial port (`DEVICE`, `DEVICE:PORT`, `DEVICE:FORMAT`, or `DEVICE:PORT:FORMAT`, repeatable — use `discover_cameras.py` to find the device/port values):
 
 ```bash
 python record_thermal_video.py --camera 1:COM4 --camera 2:COM6 \
     --output dual_recording.npz --duration 60 --compress
+```
+
+Each camera can independently use `FORMAT` of `raw` (16-bit pre-AGC, default) or `8bit` (8-bit AGC):
+
+```bash
+python record_thermal_video.py --camera 1:COM4:8bit --camera 2:COM6:raw \
+    --output mixed_recording.npz --duration 60
 ```
 
 Key flags:
@@ -70,7 +77,9 @@ Recordings are saved as NumPy `.npz` archives (optionally zstandard-compressed t
 - Single camera: `raw_thr_frames`, `raw_thr_tstamps`, `thr_cam_timestamp_offset`, `dropped_frame_count`
 - Multiple cameras: the same keys suffixed with `_0`, `_1`, ... per camera, in `--camera` order
 
-Each frame is 640x514 (16-bit), with the first 2 rows holding telemetry data (frame counter, camera timestamp) and the remaining 512 rows holding the thermal image. `dropped_frame_count` is the number of camera frames missed during logging, detected via gaps in the telemetry frame counter.
+In `raw` mode (default), each frame is 640x514 (16-bit), with the first 2 rows holding telemetry data (frame counter, camera timestamp) and the remaining 512 rows holding the thermal image. `dropped_frame_count` is the number of camera frames missed during logging, detected via gaps in the telemetry frame counter.
+
+In `8bit` mode, each frame is 640x514x3 (8-bit, converted to BGR by OpenCV from the camera's NV12 output), still with 2 telemetry rows and 512 image rows. The telemetry row's encoding differs from `raw` mode (words are split across pixels) and isn't decoded by this driver — the rows are saved as-is. Frame-counter-based drop detection isn't available in this mode, so `dropped_frame_count` is `-1` ("not tracked") for 8-bit cameras.
 
 ## License
 

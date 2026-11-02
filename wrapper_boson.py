@@ -30,18 +30,28 @@ class BosonWithTelemetry(ThreadedBoson):
         logged_tstamps (list): List of corresponding timestamps
         enable_logging (bool): Flag to control data logging
         timestamp_offset (float): Offset between system and camera timestamps
+        pixel_format (str): 'raw' (16-bit pre-AGC, Y16) or '8bit' (8-bit AGC, NV12)
     """
-    def __init__(self, device: Optional[int] = None, port: Optional[str] = None, 
-                 baudrate: int = 921600, loglevel: int = logging.WARNING):
+    def __init__(self, device: Optional[int] = None, port: Optional[str] = None,
+                 baudrate: int = 921600, loglevel: int = logging.WARNING,
+                 pixel_format: str = "raw"):
         """
         Initialize the Boson camera with telemetry support.
-        
+
         Args:
             device: Camera device index (default: None for auto-detection)
             port: Serial port for communication (default: None)
             baudrate: Serial communication baud rate (default: 921600)
             loglevel: Logging level (default: logging.WARNING)
+            pixel_format: 'raw' for 16-bit pre-AGC data (default), or '8bit' for
+                8-bit AGC data. Frame-counter telemetry is only decoded in 'raw'
+                mode (see parse_telemetry); '8bit' frames still carry the 2
+                telemetry rows, but they're saved undecoded.
         """
+        if pixel_format not in ("raw", "8bit"):
+            raise ValueError(f"pixel_format must be 'raw' or '8bit', got {pixel_format!r}")
+        self.pixel_format = pixel_format
+
         super().__init__(device=device, port=port, baudrate=baudrate, loglevel=loglevel)
 
         self.configure()
@@ -53,9 +63,10 @@ class BosonWithTelemetry(ThreadedBoson):
         self.enable_logging = False
         self.downsample_factor = 1 # No downsampling by default
 
-        # Dropped-frame tracking
+        # Dropped-frame tracking (only available in 'raw' mode, see post_cap_hook)
         self.last_frame_counter: Optional[int] = None
         self.dropped_frame_count = 0
+        self.frame_counter = 0
 
     def set_downsample_factor(self, factor: int) -> None:
         """
@@ -80,7 +91,10 @@ class BosonWithTelemetry(ThreadedBoson):
     def start_logging(self) -> None:
         """Start logging thermal frames and timestamps."""
         self.last_frame_counter = None
-        self.dropped_frame_count = 0
+        # -1 is a sentinel for "not tracked" (plain int, so it round-trips
+        # through np.savez/np.load without needing allow_pickle=True).
+        self.dropped_frame_count = 0 if self.pixel_format == "raw" else -1
+        self.frame_counter = 0
         self.enable_logging = True
         self.add_post_callback(self.post_cap_hook)
 
@@ -91,14 +105,23 @@ class BosonWithTelemetry(ThreadedBoson):
         Args:
             image: Captured thermal image array
         """
-        if self.enable_logging:
+        if not self.enable_logging:
+            return
+
+        if self.pixel_format == "raw":
             frame_counter, _ = self.parse_telemetry(image[:2, :, 0])
             self._check_dropped_frames(frame_counter)
+        else:
+            # 8-bit mode's telemetry encoding isn't decoded (see class docstring),
+            # so there's no camera-side frame counter to downsample against or to
+            # detect drops with; fall back to a simple per-callback counter.
+            frame_counter = self.frame_counter
+            self.frame_counter += 1
 
-            if self.downsample_factor > 1 and frame_counter % self.downsample_factor != 0:
-                return  # Skip this frame based on downsample factor
-            self.logged_images.append(image)
-            self.logged_tstamps.append(time.time())
+        if self.downsample_factor > 1 and frame_counter % self.downsample_factor != 0:
+            return  # Skip this frame based on downsample factor
+        self.logged_images.append(image)
+        self.logged_tstamps.append(time.time())
 
     def _check_dropped_frames(self, frame_counter: int) -> None:
         """
@@ -133,20 +156,30 @@ class BosonWithTelemetry(ThreadedBoson):
     def configure(self) -> None:
         """
         Configure camera settings for optimal thermal imaging.
-        
+
         Sets up:
         - Frame dimensions (640x514 including telemetry rows)
-        - Y16 format for 16-bit thermal data
+        - Y16 (16-bit raw) or NV12 (8-bit AGC) format, per self.pixel_format
         - Buffer size and RGB conversion settings
         """
+        fourcc = 'Y16 ' if self.pixel_format == "raw" else 'NV12'
+
+        # Width/height must be set *before* FOURCC, and FOURCC before
+        # CONVERT_RGB, or DirectShow negotiates the wrong format on Windows.
         self.camera.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.camera.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 514)
-        self.camera.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'Y16 '))
+        self.camera.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
         self.camera.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         self.camera.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.camera.cap.grab()
 
-        self.compute_timestamp_offset()
+        if self.pixel_format == "raw":
+            self.compute_timestamp_offset()
+        else:
+            # compute_timestamp_offset() relies on parse_telemetry() reading
+            # Y16 words; NV12 frames are converted to 3-channel BGR by OpenCV
+            # on Windows, so there's no camera timestamp to synchronize to.
+            self.timestamp_offset = 0.0
     
     def get_next_image(self, hflip: bool = False) -> Tuple[np.ndarray, float, int, np.ndarray]:
         """
@@ -194,8 +227,10 @@ class BosonWithTelemetry(ThreadedBoson):
         return frame_counter, timestamp
     
     def _grab(self):
-        image = np.expand_dims(self.camera.grab(), -1)
-        return image
+        image = self.camera.grab()
+        if image.ndim == 2:  # raw (Y16) mode: (514, 640) -> (514, 640, 1)
+            image = np.expand_dims(image, -1)
+        return image  # 8bit (NV12) mode is already (514, 640, 3)
 
     
 

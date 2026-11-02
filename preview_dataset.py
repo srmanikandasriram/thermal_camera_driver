@@ -55,6 +55,11 @@ def find_channels(data: dict) -> list[str]:
 def strip_telemetry(frame: np.ndarray) -> np.ndarray:
     if frame.ndim == 3 and frame.shape[-1] == 1:
         frame = frame[..., 0]
+    elif frame.ndim == 3 and frame.shape[-1] == 3:
+        # 8-bit mode: OpenCV hands back 3 near-identical channels (YUV->BGR
+        # rounding noise, not real color); average down to a single plane so
+        # cmap/clim/diffing behave the same as raw mode's single channel.
+        frame = frame.mean(axis=-1)
     return frame[TELEMETRY_ROWS:, :]
 
 
