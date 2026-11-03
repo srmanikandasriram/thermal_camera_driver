@@ -15,12 +15,17 @@ Usage:
     # Mixed pixel formats: camera 1 in 8-bit AGC, camera 2 in raw 16-bit (default)
     python record_thermal_video.py --camera 1:COM4:8bit --camera 2:COM6:raw \\
         --output mixed_recording.npz --duration 60
+
+    # Whether each camera has a telemetry header is auto-detected by default;
+    # force it explicitly with "telemetry" / "no-telemetry" if needed
+    python record_thermal_video.py --camera 1:COM4:no-telemetry \\
+        --output no_telemetry_recording.npz --duration 60
 """
 
 import sys
 import argparse
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -30,21 +35,30 @@ from tqdm import tqdm
 from wrapper_boson import BosonWithTelemetry
 
 
-def parse_camera_spec(spec: str) -> Tuple[int, Optional[str], str]:
+def parse_camera_spec(spec: str) -> Tuple[int, Optional[str], str, Union[bool, str]]:
     """
-    Parse a "--camera" value of the form "DEVICE", "DEVICE:PORT",
-    "DEVICE:FORMAT", or "DEVICE:PORT:FORMAT".
+    Parse a "--camera" value of the form "DEVICE[:PORT][:FORMAT][:TELEMETRY]",
+    where FORMAT and TELEMETRY modifiers may appear in either order.
 
     Args:
-        spec: Raw command line value, e.g. "0", "1:COM4", or "1:COM4:8bit"
+        spec: Raw command line value, e.g. "0", "1:COM4", "1:COM4:8bit", or
+            "1:COM4:no-telemetry"
 
     Returns:
-        Tuple of (device index, port or None, pixel format: "raw" or "8bit")
+        Tuple of (device index, port or None, pixel format: "raw" or "8bit",
+        has_telemetry: "auto" by default, or True/False if the "telemetry" /
+        "no-telemetry" modifier was given explicitly)
     """
     parts = spec.split(":")
     pixel_format = "raw"
-    if parts and parts[-1].lower() in ("raw", "8bit"):
-        pixel_format = parts.pop().lower()
+    has_telemetry: Union[bool, str] = "auto"
+    modifiers = {"raw", "8bit", "telemetry", "no-telemetry"}
+    while parts and parts[-1].lower() in modifiers:
+        token = parts.pop().lower()
+        if token in ("raw", "8bit"):
+            pixel_format = token
+        else:
+            has_telemetry = token == "telemetry"
 
     if len(parts) == 1:
         device_str, port = parts[0], None
@@ -53,7 +67,7 @@ def parse_camera_spec(spec: str) -> Tuple[int, Optional[str], str]:
     else:
         raise ValueError(f"Invalid --camera spec: {spec!r}")
 
-    return int(device_str), port, pixel_format
+    return int(device_str), port, pixel_format, has_telemetry
 
 
 def parse_args() -> argparse.Namespace:
@@ -76,14 +90,26 @@ Examples:
     # Camera 1 in 8-bit AGC mode, camera 2 in raw 16-bit mode
     python record_thermal_video.py --camera 1:COM4:8bit --camera 2:COM6:raw \\
         --output mixed_recording.npz --duration 60
+
+    # Whether each camera has a telemetry header is auto-detected by default;
+    # force it explicitly with "telemetry" / "no-telemetry" if needed
+    python record_thermal_video.py --camera 1:COM4:no-telemetry \\
+        --output no_telemetry_recording.npz --duration 60
         """
     )
     parser.add_argument('--camera', action='append', dest='cameras', default=None,
-                       help='Camera as DEVICE, DEVICE:PORT, DEVICE:FORMAT, or '
-                            'DEVICE:PORT:FORMAT (repeatable), where FORMAT is '
-                            '"raw" (16-bit pre-AGC, default) or "8bit" (8-bit AGC; '
-                            'telemetry rows are saved but not decoded, see README). '
-                            'If omitted, a single auto-detected camera is used in raw mode.')
+                       help='Camera as DEVICE, optionally followed by :PORT and/or '
+                            'modifiers (repeatable), e.g. "1:COM4:8bit:no-telemetry". '
+                            'FORMAT modifier is "raw" (16-bit pre-AGC, default) or '
+                            '"8bit" (8-bit AGC; telemetry rows are saved but not '
+                            'decoded, see README). TELEMETRY modifier is "telemetry" '
+                            'or "no-telemetry" to force whether the camera has a '
+                            'telemetry header, instead of auto-detecting it (the '
+                            'default) by checking whether frames come back as '
+                            '640x514 or 640x512 (see README). Without telemetry, '
+                            'drop detection is disabled and only software timestamps '
+                            'are used. If omitted, a single auto-detected camera is '
+                            'used in raw mode.')
     parser.add_argument('--output', type=str, required=True,
                        help='Output file path (will create directories if needed)')
     parser.add_argument('--duration', type=int, default=10,
@@ -117,14 +143,15 @@ def initialize_cameras(camera_specs: List[str], disable_auto_ffc: bool,
     Raises:
         RuntimeError: If any camera fails to initialize
     """
-    specs = [parse_camera_spec(s) for s in camera_specs] if camera_specs else [(None, None, "raw")]
+    specs = [parse_camera_spec(s) for s in camera_specs] if camera_specs else [(None, None, "raw", "auto")]
     cameras: List[BosonWithTelemetry] = []
 
     try:
-        for i, (device, port, pixel_format) in enumerate(specs):
+        for i, (device, port, pixel_format, has_telemetry) in enumerate(specs):
             print(f"Connecting to thermal camera {i} (device={device}, port={port}, "
-                  f"pixel_format={pixel_format})...")
-            camera = BosonWithTelemetry(device=device, port=port, pixel_format=pixel_format)
+                  f"pixel_format={pixel_format}, has_telemetry={has_telemetry})...")
+            camera = BosonWithTelemetry(device=device, port=port, pixel_format=pixel_format,
+                                       has_telemetry=has_telemetry)
             cameras.append(camera)
             print(f"Camera {i} connected successfully.")
 
@@ -233,7 +260,7 @@ def save_data(cameras: List[BosonWithTelemetry], output_file: str, compress: boo
     print("Processing and saving data...")
 
     def dropped_str(count: int) -> str:
-        return "not tracked (8bit mode)" if count < 0 else f"{count} dropped"
+        return "not tracked (8bit mode and/or no telemetry)" if count < 0 else f"{count} dropped"
 
     arrays = {}
     if len(cameras) == 1:

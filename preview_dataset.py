@@ -3,7 +3,9 @@
 
 Handles both single recordings (keys `raw_thr_frames`, `raw_thr_tstamps`)
 and dual recordings (same keys with `_A`/`_B` suffixes). The telemetry
-header (first two rows of each frame) is stripped before display.
+header (first two rows of each frame) is stripped before display, unless
+the recording was made with the camera's telemetry overlay off (frames
+are 640x512 instead of 640x514), in which case there's no header to strip.
 `raw_thr_tstamps` is already an absolute software timestamp (the
 `thr_cam_timestamp_offset` field is only for cross-checking against the
 camera's telemetry and is not applied here); it is shown alongside the
@@ -60,6 +62,12 @@ def strip_telemetry(frame: np.ndarray) -> np.ndarray:
         # rounding noise, not real color); average down to a single plane so
         # cmap/clim/diffing behave the same as raw mode's single channel.
         frame = frame.mean(axis=-1)
+    # Recordings made with --camera ...:no-telemetry have no header rows at
+    # all (640x512 instead of 640x514); infer that from the frame height
+    # rather than requiring a separate flag, since the two heights are
+    # unambiguous.
+    if frame.shape[0] == 512:
+        return frame
     return frame[TELEMETRY_ROWS:, :]
 
 

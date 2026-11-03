@@ -9,7 +9,7 @@ import cv2
 import time
 import logging
 import numpy as np
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 from flirpy.camera.threadedboson import ThreadedBoson
 
@@ -31,10 +31,16 @@ class BosonWithTelemetry(ThreadedBoson):
         enable_logging (bool): Flag to control data logging
         timestamp_offset (float): Offset between system and camera timestamps
         pixel_format (str): 'raw' (16-bit pre-AGC, Y16) or '8bit' (8-bit AGC, NV12)
+        has_telemetry (bool): Whether the camera is configured to prepend the
+            2-row telemetry header to each frame. This is a camera-firmware
+            setting (set externally, e.g. via FLIR's config tool) that this
+            class cannot change. By default it's auto-detected on connect
+            (see has_telemetry constructor arg); once connected this always
+            reflects the camera's actual, resolved state, never "auto".
     """
     def __init__(self, device: Optional[int] = None, port: Optional[str] = None,
                  baudrate: int = 921600, loglevel: int = logging.WARNING,
-                 pixel_format: str = "raw"):
+                 pixel_format: str = "raw", has_telemetry: Union[bool, str] = "auto"):
         """
         Initialize the Boson camera with telemetry support.
 
@@ -45,12 +51,43 @@ class BosonWithTelemetry(ThreadedBoson):
             loglevel: Logging level (default: logging.WARNING)
             pixel_format: 'raw' for 16-bit pre-AGC data (default), or '8bit' for
                 8-bit AGC data. Frame-counter telemetry is only decoded in 'raw'
-                mode (see parse_telemetry); '8bit' frames still carry the 2
-                telemetry rows, but they're saved undecoded.
+                mode with telemetry present (see parse_telemetry); '8bit'
+                frames carry the 2 telemetry rows (when present) but they're
+                saved undecoded.
+            has_telemetry: Whether the camera is actually configured to embed
+                the 2-row telemetry header. One of True, False, or "auto"
+                (default). "auto" requests the 514-row (with-telemetry) frame
+                height and, right after connecting, checks what the camera
+                actually delivers: 514 rows confirms telemetry is present,
+                512 rows means it's off, and has_telemetry is set accordingly
+                — see _resolve_frame_shape(). Pass True/False explicitly to
+                assert a specific mode instead; a camera that doesn't match it
+                then raises immediately rather than being silently adapted to.
+                Without telemetry there's no camera-side frame counter or
+                camera timestamp, so drop detection is disabled
+                (dropped_frame_count stays -1) and recording falls back to a
+                software frame counter and timestamp_offset=0.0 (per-frame
+                timestamps are always software `time.time()` values
+                regardless of this setting).
         """
         if pixel_format not in ("raw", "8bit"):
             raise ValueError(f"pixel_format must be 'raw' or '8bit', got {pixel_format!r}")
         self.pixel_format = pixel_format
+
+        if isinstance(has_telemetry, bool):
+            self._telemetry_auto = False
+            self.has_telemetry = has_telemetry
+        elif has_telemetry == "auto":
+            self._telemetry_auto = True
+            self.has_telemetry = True  # optimistic guess; _resolve_frame_shape() confirms it
+        else:
+            raise ValueError(f"has_telemetry must be True, False, or 'auto', got {has_telemetry!r}")
+
+        self._expected_rows = 514 if self.has_telemetry else 512
+        # Only raw (Y16) mode with a real telemetry header has a decodable
+        # camera-side frame counter/timestamp (8-bit NV12 telemetry uses a
+        # different bit layout that this driver doesn't decode, see above).
+        self._decode_telemetry = pixel_format == "raw" and self.has_telemetry
 
         super().__init__(device=device, port=port, baudrate=baudrate, loglevel=loglevel)
 
@@ -63,7 +100,7 @@ class BosonWithTelemetry(ThreadedBoson):
         self.enable_logging = False
         self.downsample_factor = 1 # No downsampling by default
 
-        # Dropped-frame tracking (only available in 'raw' mode, see post_cap_hook)
+        # Dropped-frame tracking (only available when self._decode_telemetry, see post_cap_hook)
         self.last_frame_counter: Optional[int] = None
         self.dropped_frame_count = 0
         self.frame_counter = 0
@@ -93,7 +130,7 @@ class BosonWithTelemetry(ThreadedBoson):
         self.last_frame_counter = None
         # -1 is a sentinel for "not tracked" (plain int, so it round-trips
         # through np.savez/np.load without needing allow_pickle=True).
-        self.dropped_frame_count = 0 if self.pixel_format == "raw" else -1
+        self.dropped_frame_count = 0 if self._decode_telemetry else -1
         self.frame_counter = 0
         self.enable_logging = True
         self.add_post_callback(self.post_cap_hook)
@@ -108,13 +145,14 @@ class BosonWithTelemetry(ThreadedBoson):
         if not self.enable_logging:
             return
 
-        if self.pixel_format == "raw":
+        if self._decode_telemetry:
             frame_counter, _ = self.parse_telemetry(image[:2, :, 0])
             self._check_dropped_frames(frame_counter)
         else:
-            # 8-bit mode's telemetry encoding isn't decoded (see class docstring),
-            # so there's no camera-side frame counter to downsample against or to
-            # detect drops with; fall back to a simple per-callback counter.
+            # No decodable camera-side frame counter, either because the
+            # telemetry header isn't decoded for this pixel_format (8-bit) or
+            # because the camera has no telemetry header at all; fall back to
+            # a simple per-callback counter.
             frame_counter = self.frame_counter
             self.frame_counter += 1
 
@@ -158,7 +196,8 @@ class BosonWithTelemetry(ThreadedBoson):
         Configure camera settings for optimal thermal imaging.
 
         Sets up:
-        - Frame dimensions (640x514 including telemetry rows)
+        - Frame dimensions (640x514 with telemetry, 640x512 without, per
+          self.has_telemetry)
         - Y16 (16-bit raw) or NV12 (8-bit AGC) format, per self.pixel_format
         - Buffer size and RGB conversion settings
         """
@@ -167,40 +206,103 @@ class BosonWithTelemetry(ThreadedBoson):
         # Width/height must be set *before* FOURCC, and FOURCC before
         # CONVERT_RGB, or DirectShow negotiates the wrong format on Windows.
         self.camera.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self.camera.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 514)
+        self.camera.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._expected_rows)
         self.camera.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
         self.camera.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         self.camera.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.camera.cap.grab()
 
-        if self.pixel_format == "raw":
+        self._resolve_frame_shape()
+
+        if self._decode_telemetry:
             self.compute_timestamp_offset()
         else:
-            # compute_timestamp_offset() relies on parse_telemetry() reading
-            # Y16 words; NV12 frames are converted to 3-channel BGR by OpenCV
-            # on Windows, so there's no camera timestamp to synchronize to.
+            # Either compute_timestamp_offset() has nothing to decode (no
+            # telemetry header at all), or it relies on parse_telemetry()
+            # reading Y16 words that NV12's 8-bit conversion doesn't preserve
+            # (see class docstring) — either way there's no camera timestamp
+            # to synchronize to, so fall back to system time only.
             self.timestamp_offset = 0.0
+
+    def _resolve_frame_shape(self) -> None:
+        """
+        Confirm, or in "auto" mode detect, whether the camera is actually
+        delivering the frame height `configure()` just requested.
+
+        `cv2.VideoCapture.set()` doesn't reliably fail when DirectShow can't
+        negotiate the requested resolution/format on Windows — it silently
+        keeps whatever the camera was already streaming. In "auto" mode
+        that's exactly the signal used to detect a missing telemetry header:
+        we always request the 514-row (with-telemetry) height, and if the
+        camera only delivers 512 rows, there's no telemetry, so
+        has_telemetry/_expected_rows/_decode_telemetry are updated to match.
+        In explicit mode (has_telemetry passed as True/False), any mismatch
+        instead means the caller's assertion about the camera was wrong, so
+        it's raised as an error rather than silently adapted to — otherwise
+        it would only show up later as garbage frame counters/timestamps
+        decoded from real image data, or image rows misaligned by the
+        telemetry offset.
+        """
+        image = self._grab()
+        expected_channels = 3 if self.pixel_format == "8bit" else 1
+        rows, cols = image.shape[0], image.shape[1]
+
+        if self._telemetry_auto:
+            if cols != 640 or rows not in (512, 514) or image.shape[2] != expected_channels:
+                raise RuntimeError(
+                    f"Camera frame shape {image.shape} is neither a "
+                    f"with-telemetry (514, 640, {expected_channels}) nor a "
+                    f"no-telemetry (512, 640, {expected_channels}) frame for "
+                    f"pixel_format={self.pixel_format!r}."
+                )
+            self.has_telemetry = rows == 514
+            self._expected_rows = rows
+            self._decode_telemetry = self.pixel_format == "raw" and self.has_telemetry
+            logger.info(f"Auto-detected has_telemetry={self.has_telemetry} ({rows} rows)")
+            return
+
+        expected_shape = (self._expected_rows, 640, expected_channels)
+        if image.shape != expected_shape:
+            raise RuntimeError(
+                f"Camera frame shape {image.shape} does not match the "
+                f"requested {expected_shape} (pixel_format={self.pixel_format!r}, "
+                f"has_telemetry={self.has_telemetry}). The camera's telemetry "
+                "overlay setting likely doesn't match has_telemetry — check "
+                "the camera's configuration, or pass has_telemetry=\"auto\" "
+                "to detect it instead."
+            )
     
-    def get_next_image(self, hflip: bool = False) -> Tuple[np.ndarray, float, int, np.ndarray]:
+    def get_next_image(self, hflip: bool = False) -> Tuple[np.ndarray, float, Optional[int], Optional[np.ndarray]]:
         """
         Get the next thermal image with telemetry data.
-        
+
         Args:
             hflip: Whether to horizontally flip the image (default: False)
-            
+
         Returns:
             Tuple containing:
             - image: Thermal image array (512x640)
-            - timestamp: Synchronized timestamp
-            - frame_number: Camera frame counter
-            - telemetry: Raw telemetry data array
+            - timestamp: Synchronized timestamp, or software time.time() if
+              there's no camera timestamp to synchronize to
+            - frame_number: Camera frame counter, or None if not available
+            - telemetry: Raw telemetry data array, or None if the camera has
+              no telemetry header
         """
         latest_image = self.latest()
 
-        telemetry = latest_image[:2, :, 0]
-        image = latest_image[2:, :, 0]
-        frame_number, cam_timestamp = self.parse_telemetry(telemetry)
-        timestamp = cam_timestamp + self.timestamp_offset
+        if self.has_telemetry:
+            telemetry = latest_image[:2, :, 0]
+            image = latest_image[2:, :, 0]
+        else:
+            telemetry = None
+            image = latest_image[:, :, 0]
+
+        if self._decode_telemetry:
+            frame_number, cam_timestamp = self.parse_telemetry(telemetry)
+            timestamp = cam_timestamp + self.timestamp_offset
+        else:
+            frame_number = None
+            timestamp = time.time()
 
         if hflip:
             image = cv2.flip(image, 1)
