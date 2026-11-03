@@ -26,8 +26,11 @@ class BosonWithTelemetry(ThreadedBoson):
     - Synchronized timestamp management
     
     Attributes:
-        logged_images (list): List of captured thermal frames
-        logged_tstamps (list): List of corresponding timestamps
+        logged_images (list): List of captured thermal frames (only populated
+            when start_logging() was called without max_frames; otherwise use
+            the logged_frames_array/logged_tstamps_array/frame_count properties,
+            which work either way)
+        logged_tstamps (list): List of corresponding timestamps (see above)
         enable_logging (bool): Flag to control data logging
         timestamp_offset (float): Offset between system and camera timestamps
         pixel_format (str): 'raw' (16-bit pre-AGC, Y16) or '8bit' (8-bit AGC, NV12)
@@ -100,6 +103,12 @@ class BosonWithTelemetry(ThreadedBoson):
         self.enable_logging = False
         self.downsample_factor = 1 # No downsampling by default
 
+        # Preallocated-buffer state (see start_logging's max_frames arg)
+        self._preallocated = False
+        self._frames_buf: Optional[np.ndarray] = None
+        self._tstamps_buf: Optional[np.ndarray] = None
+        self._frame_write_idx = 0
+
         # Dropped-frame tracking (only available when self._decode_telemetry, see post_cap_hook)
         self.last_frame_counter: Optional[int] = None
         self.dropped_frame_count = 0
@@ -125,13 +134,46 @@ class BosonWithTelemetry(ThreadedBoson):
         """Stop logging thermal frames and timestamps."""
         self.enable_logging = False
 
-    def start_logging(self) -> None:
-        """Start logging thermal frames and timestamps."""
+    def start_logging(self, max_frames: Optional[int] = None) -> None:
+        """
+        Start logging thermal frames and timestamps.
+
+        Args:
+            max_frames: If given, preallocate a fixed-size buffer for this
+                many frames instead of growing a Python list of per-frame
+                arrays. Converting a list of many large arrays into a single
+                ndarray at save time (`np.array(list_of_arrays)`) needs to
+                hold the list *and* a freshly allocated copy of the same
+                size in memory at once — for long/high-fps recordings that
+                can momentarily double peak memory and fail to allocate even
+                though the data itself fit in RAM during capture. Pass an
+                upper-bound frame count (e.g. from expected duration * fps)
+                to avoid that; actual frame count may be lower; if it's
+                exceeded, the buffer grows (doubling) as a safety net, at
+                the cost of a similar one-off copy.
+        """
         self.last_frame_counter = None
         # -1 is a sentinel for "not tracked" (plain int, so it round-trips
         # through np.savez/np.load without needing allow_pickle=True).
         self.dropped_frame_count = 0 if self._decode_telemetry else -1
         self.frame_counter = 0
+        self._frame_write_idx = 0
+
+        if max_frames is not None:
+            channels = 3 if self.pixel_format == "8bit" else 1
+            dtype = np.uint8 if self.pixel_format == "8bit" else np.uint16
+            self._frames_buf = np.empty((max_frames, self._expected_rows, 640, channels), dtype=dtype)
+            self._tstamps_buf = np.empty(max_frames, dtype=np.float64)
+            self._preallocated = True
+            logger.info(
+                f"Preallocated frame buffer for {max_frames} frames "
+                f"({self._frames_buf.nbytes / (1024 ** 2):.0f} MiB)"
+            )
+        else:
+            self.logged_images = []
+            self.logged_tstamps = []
+            self._preallocated = False
+
         self.enable_logging = True
         self.add_post_callback(self.post_cap_hook)
 
@@ -158,8 +200,59 @@ class BosonWithTelemetry(ThreadedBoson):
 
         if self.downsample_factor > 1 and frame_counter % self.downsample_factor != 0:
             return  # Skip this frame based on downsample factor
-        self.logged_images.append(image)
-        self.logged_tstamps.append(time.time())
+
+        timestamp = time.time()
+        if self._preallocated:
+            if self._frame_write_idx >= self._frames_buf.shape[0]:
+                self._grow_buffers()
+            self._frames_buf[self._frame_write_idx] = image
+            self._tstamps_buf[self._frame_write_idx] = timestamp
+            self._frame_write_idx += 1
+        else:
+            self.logged_images.append(image)
+            self.logged_tstamps.append(timestamp)
+
+    def _grow_buffers(self) -> None:
+        """
+        Double the preallocated frame/timestamp buffers when start_logging's
+        max_frames estimate turns out too small. This still needs a one-off
+        copy of the filled portion (same cost start_logging's docstring
+        warns about for the list-based fallback), but only if the estimate
+        was wrong, rather than unconditionally on every recording.
+        """
+        old_capacity = self._frames_buf.shape[0]
+        new_capacity = max(old_capacity * 2, old_capacity + 1)
+        logger.warning(
+            f"Preallocated frame buffer of {old_capacity} frames exceeded; "
+            f"growing to {new_capacity}. Consider a larger --duration margin."
+        )
+
+        new_frames_buf = np.empty((new_capacity,) + self._frames_buf.shape[1:], dtype=self._frames_buf.dtype)
+        new_frames_buf[:self._frame_write_idx] = self._frames_buf[:self._frame_write_idx]
+        self._frames_buf = new_frames_buf
+
+        new_tstamps_buf = np.empty(new_capacity, dtype=np.float64)
+        new_tstamps_buf[:self._frame_write_idx] = self._tstamps_buf[:self._frame_write_idx]
+        self._tstamps_buf = new_tstamps_buf
+
+    @property
+    def frame_count(self) -> int:
+        """Number of frames captured by the current/last logging session."""
+        return self._frame_write_idx if self._preallocated else len(self.logged_images)
+
+    @property
+    def logged_frames_array(self) -> np.ndarray:
+        """Captured frames as a single ndarray, avoiding an extra full copy when preallocated."""
+        if self._preallocated:
+            return self._frames_buf[:self._frame_write_idx]
+        return np.asarray(self.logged_images)
+
+    @property
+    def logged_tstamps_array(self) -> np.ndarray:
+        """Captured timestamps as a single ndarray, avoiding an extra full copy when preallocated."""
+        if self._preallocated:
+            return self._tstamps_buf[:self._frame_write_idx]
+        return np.asarray(self.logged_tstamps)
 
     def _check_dropped_frames(self, frame_counter: int) -> None:
         """

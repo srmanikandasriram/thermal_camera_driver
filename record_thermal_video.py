@@ -24,6 +24,7 @@ Usage:
 
 import sys
 import argparse
+import math
 import time
 from typing import List, Optional, Tuple, Union
 from pathlib import Path
@@ -33,6 +34,36 @@ import numpy as np
 from tqdm import tqdm
 
 from wrapper_boson import BosonWithTelemetry
+
+# Boson's nominal max frame rate; used as an upper-bound estimate for
+# preallocating each camera's frame buffer (see estimate_max_frames).
+NOMINAL_MAX_FPS = 60
+
+
+def estimate_max_frames(duration: int, downsample: int) -> Optional[int]:
+    """
+    Estimate an upper bound on the number of frames a fixed-duration
+    recording will store, for BosonWithTelemetry.start_logging's max_frames.
+
+    Padded generously (10% + 5 seconds) above the nominal frame rate to
+    absorb clock drift and the recording loop's own polling granularity,
+    while still comfortably avoiding the ~2x peak-memory spike that
+    converting an unbounded, growing list of frames into a single array
+    would cause for long/high-fps recordings (see start_logging).
+
+    Args:
+        duration: Requested recording duration in seconds, or <= 0 for
+            manual stop
+        downsample: Temporal downsample factor
+
+    Returns:
+        Estimated max frame count, or None if duration is manual (<=0),
+        since there's no bound to estimate in that case
+    """
+    if duration <= 0:
+        return None
+    native_frames = (duration + 5) * NOMINAL_MAX_FPS * 1.1
+    return math.ceil(native_frames / downsample)
 
 
 def parse_camera_spec(spec: str) -> Tuple[int, Optional[str], str, Union[bool, str]]:
@@ -220,8 +251,9 @@ def record_thermal_data(cameras: List[BosonWithTelemetry], duration: int, downsa
     print("Recording started. Press any key in the popup window to stop early...")
 
     start_time = time.time()
+    max_frames = estimate_max_frames(duration, downsample)
     for camera in cameras:
-        camera.start_logging()
+        camera.start_logging(max_frames=max_frames)
 
     try:
         with tqdm(total=duration if duration > 0 else None, desc="Recording", unit="s") as pbar:
@@ -262,23 +294,27 @@ def save_data(cameras: List[BosonWithTelemetry], output_file: str, compress: boo
     def dropped_str(count: int) -> str:
         return "not tracked (8bit mode and/or no telemetry)" if count < 0 else f"{count} dropped"
 
+    # camera.logged_frames_array/logged_tstamps_array are already ndarrays
+    # (a zero-copy view when the buffer was preallocated) rather than
+    # Python lists, so there's no np.array(...) conversion here that would
+    # momentarily need a second full-size copy in memory (see
+    # BosonWithTelemetry.start_logging).
     arrays = {}
     if len(cameras) == 1:
         camera = cameras[0]
-        arrays['raw_thr_frames'] = np.array(camera.logged_images)
-        arrays['raw_thr_tstamps'] = np.array(camera.logged_tstamps)
+        arrays['raw_thr_frames'] = camera.logged_frames_array
+        arrays['raw_thr_tstamps'] = camera.logged_tstamps_array
         arrays['thr_cam_timestamp_offset'] = camera.timestamp_offset
         arrays['dropped_frame_count'] = camera.dropped_frame_count
-        print(f"Captured {len(arrays['raw_thr_frames'])} frames "
+        print(f"Captured {camera.frame_count} frames "
               f"({dropped_str(camera.dropped_frame_count)})")
     else:
         for i, camera in enumerate(cameras):
-            frames = np.array(camera.logged_images)
-            arrays[f'raw_thr_frames_{i}'] = frames
-            arrays[f'raw_thr_tstamps_{i}'] = np.array(camera.logged_tstamps)
+            arrays[f'raw_thr_frames_{i}'] = camera.logged_frames_array
+            arrays[f'raw_thr_tstamps_{i}'] = camera.logged_tstamps_array
             arrays[f'thr_cam_timestamp_offset_{i}'] = camera.timestamp_offset
             arrays[f'dropped_frame_count_{i}'] = camera.dropped_frame_count
-            print(f"Camera {i} captured {len(frames)} frames "
+            print(f"Camera {i} captured {camera.frame_count} frames "
                   f"({dropped_str(camera.dropped_frame_count)})")
 
     np.savez(output_file, **arrays)

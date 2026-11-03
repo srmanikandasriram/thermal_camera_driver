@@ -71,6 +71,8 @@ Key flags:
 
 During recording, a small window pops up — press any key in it to stop early, or Ctrl+C.
 
+For a fixed `--duration`, each camera's frame buffer is preallocated upfront from an estimate based on duration/downsample (logged as "Preallocated frame buffer..."), rather than growing a list that gets converted to one big array at save time — that conversion needs the list *and* a fresh copy in memory at once, which for long/high-fps recordings can fail to allocate even though the data itself fit in RAM during capture. If actual frames exceed the estimate, the buffer grows automatically (logged as a warning); with manual-stop recording (`--duration -1`) there's no upfront estimate, so memory use is only bounded by available RAM.
+
 ### Previewing a recording
 
 ```bash
