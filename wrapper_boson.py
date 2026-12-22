@@ -16,6 +16,12 @@ from flirpy.camera.threadedboson import ThreadedBoson
 logger = logging.getLogger(__name__)
 
 
+# Number of V4L2 capture buffers. Frames arriving while all buffers are full are
+# lost, so this is how long the capture thread can stall without dropping
+# (~165 ms at 60fps). OpenCV's V4L2 backend accepts at most 10.
+CAPTURE_BUFFER_SIZE = 10
+
+
 class BosonWithTelemetry(ThreadedBoson):
     """
     Enhanced FLIR Boson camera wrapper with telemetry logging support.
@@ -280,6 +286,9 @@ class BosonWithTelemetry(ThreadedBoson):
         Compute the offset between system time and camera timestamp.
         This ensures synchronized timestamps across different time sources.
         """
+        # Discard queued frames first: a stale one would inflate the offset.
+        for _ in range(CAPTURE_BUFFER_SIZE):
+            self.camera.cap.grab()
         (_, latest_image), system_time = self.camera.cap.read(), time.time()
         _, cam_timestamp = self.parse_telemetry(latest_image[:2, :])
         self.timestamp_offset = system_time - cam_timestamp
@@ -302,7 +311,11 @@ class BosonWithTelemetry(ThreadedBoson):
         self.camera.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._expected_rows)
         self.camera.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
         self.camera.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-        self.camera.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not self.camera.cap.set(cv2.CAP_PROP_BUFFERSIZE, CAPTURE_BUFFER_SIZE):
+            logger.warning(
+                f"Camera backend did not accept a capture buffer size of "
+                f"{CAPTURE_BUFFER_SIZE}; brief stalls may drop frames"
+            )
         self.camera.cap.grab()
 
         self._resolve_frame_shape()
